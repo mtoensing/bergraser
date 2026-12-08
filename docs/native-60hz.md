@@ -113,6 +113,62 @@ also affects emulated DMA timing, so replacing it by high-res fragment counts
 would incorrectly change guest behavior. First compare a real game command
 stream at native resolution, then enable 2× output for eligible passes.
 
+## Live renderer and actual raster acceleration (development checkpoint)
+
+On the RG40XX-H the live GLES prototype renders real temporal race frames,
+not just a captured triangle. CPU VRAM is the fallback; an owner map prevents
+an earlier eligible triangle from overwriting software-drawn HUD/sprites.
+Dirty texture page / CLUT tiles disqualify candidates with late mutations.
+At true 640×480, 93.21–94.08% of native visible pixels were eligible in three
+120-frame intervals. This is eligibility/visibility coverage, not a claim
+that every 640×480 sample is drawn by the polygon path.
+
+Actual played interval: phase 3, 450 updates/swaps, 450 timer ticks, same
+script and initial frame 440 / clock 1571. HZ=0 intentionally removes the
+wall-clock cap to measure renderer headroom; stock game logic advances one
+original nominal 30 Hz tick per swap. No claim of correct-speed 60 gameplay.
+
+| Renderer / build | FPS | Native writes |
+| --- | ---: | ---: |
+| Optimized native, ordinary compiler | 35.516 | 113,191,465 |
+| Optimized native, GCC LTO | 38.745 | 113,191,465 |
+| Exact scanline and affine stepping (separate live run) | 45.697 | 111,204,911 |
+| Native CPU + GPU 640×480 owner compositor | 28.474 | 113,191,465 |
+| Deferred native/GPU integer compute + 640×480 compositor | 16.037 | 113,191,465 |
+| Four native CPU bands + LTO, normal SDL | 59.831 | 113,191,465 |
+| Four native CPU bands + LTO, 640×480 GLES | 31.377 | 113,191,465 |
+
+The faster span result had a different exact game command stream after the
+window started; compare the independent shadow verifier, not just cross-run
+totals. The shadow verifier compared more than 600,000 live triangle draws
+from identical canonical VRAM against the scalar implementation with no
+pixel or counter mismatch. 4,096 synthetic cases also matched.
+
+GPU compute really skipped native per-pixel CPU work, but synchronous
+dispatch/map/apply cost 38–43 ms per large batch: this path is explicitly
+rejected for release. CPU GP0/raster was 62.8–64.0% wall time in the
+post-optimization profile; GTE 6.9–7.9%, SPU 2.5–2.7%. With native CPU
+bands, batches took about 1.8–2.25 ms each (roughly one large batch per race
+frame). Batches below the current 24-triangle threshold stayed scalar.
+An asset-free four-thread test matched full VRAM, owner metadata and
+counters against an independent scalar reference on 820 overlapping draws.
+The high-res path incurred 7.3–10.4 ms swap time plus ~5.5 ms uploads and
+submission. Dirty uploads and cropped owner maps are a next optimization.
+
+Private reproducibility (no checked-in media): run the existing
+scripts/build-arm64.sh with validated SLPS-00001 inputs, then run
+bash experiments/build-live-gpu.sh with the same local build directory.
+The second script applies hooks only to a disposable runtime copy. Enable
+RR_NATIVE_THREADS=4 for parallel native rendering. For the real high-res
+compositor add RR_LIVE_GPU=1 and RR_GPU_NATIVE=1. Use RR_GPU_TRACE=1 for
+per-stage costs, RR_PERF_FRAMES=450 for the race gate, and
+PAD_SCRIPT='1200:start 1260: 1600:start 1660: 2200:cross' with PAD_DIGITAL=1.
+Use HZ=0 only while measuring native headroom. The optional fragment
+backend is experimental and remains disabled; it is not the measured
+CPU-band or compute backend. Leave all experimental options off for a
+normal build, do not overwrite the installed port, and never distribute
+private runtime binaries containing generated game code.
+
 ## Genuine 60 Hz gameplay mode (separate from renderer)
 
 The matching C in upstream src/fn documents what the functions do. The M0

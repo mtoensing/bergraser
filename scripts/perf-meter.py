@@ -14,12 +14,18 @@ video = args.m0 / "video.c"
 code = video.read_text()
 anchor = "static void trace_frame(Uint64 begin, Uint64 presented)"
 probe = r"""
+static int frame_time_order(const void *p, const void *q)
+{
+    Uint64 a=*(const Uint64 *)p, b=*(const Uint64 *)q;
+    return (a>b)-(a<b);
+}
+
 static void trace_race(void)
 {
     static unsigned target, phase_target = 3;
     static int configured, active;
     static unsigned frames;
-    static Uint64 start;
+    static Uint64 start,last,interval[4000];
     static u16 start_frame;
     static u32 start_clock;
     const char *s;
@@ -41,7 +47,7 @@ static void trace_race(void)
     __builtin_memcpy(&clock, RAM + 0x12CD20, sizeof clock);
     if (!active && state == 1 && phase == phase_target) {
         active = 1;
-        start = SDL_GetPerformanceCounter();
+        start = last = SDL_GetPerformanceCounter();
         start_frame = frame;
         start_clock = clock;
         start_pixels = g_pixels;
@@ -51,14 +57,33 @@ static void trace_race(void)
         return;
     }
     if (!active) return;
+    Uint64 now=SDL_GetPerformanceCounter();
+    if(frames<sizeof interval/sizeof *interval)interval[frames]=now-last;
+    last=now;
     if (++frames != target && state == 1 && phase == phase_target) return;
-    double elapsed = (SDL_GetPerformanceCounter() - start) /
-                     (double)SDL_GetPerformanceFrequency();
+    double frequency=(double)SDL_GetPerformanceFrequency();
+    double elapsed = (now - start) / frequency;
     printf("race probe: state=%u phase=%u seconds=%.3f swaps=%u fps=%.3f "
            "game_updates=%u clock_ticks=%u pixels=%llu complete=%d\n",
            state, (unsigned)phase, elapsed, frames, frames / elapsed,
            (unsigned)(u16)(frame - start_frame),
            start_clock - clock, g_pixels - start_pixels, frames == target);
+    if(frames&&frames<=sizeof interval/sizeof *interval){
+        unsigned over60=0;
+        for(unsigned i=0;i<frames;i++)if(interval[i]*60>frequency)over60++;
+        qsort(interval,frames,sizeof *interval,frame_time_order);
+        printf("race frame intervals: p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f over_16.667ms=%u/%u\n",
+               interval[(frames-1)*50/100]*1000.0/frequency,
+               interval[(frames-1)*95/100]*1000.0/frequency,
+               interval[(frames-1)*99/100]*1000.0/frequency,
+               interval[frames-1]*1000.0/frequency,over60,frames);
+    }
+    if(getenv("RR_PERF_HASH")){
+        extern u16 VRAM[1024*512];
+        u64 hash=0xcbf29ce484222325ULL;
+        for(unsigned i=0;i<1024*512;i++)hash=(hash^VRAM[i])*0x100000001b3ULL;
+        printf("race endpoint native VRAM digest: %016llx\n",(unsigned long long)hash);
+    }
     fflush(stdout);
     { void report(int); report(0); }
 }
