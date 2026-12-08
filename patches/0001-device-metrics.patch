@@ -1,0 +1,51 @@
+diff --git a/tools/m0/video.c b/tools/m0/video.c
+index cb91c8b..107c9d3 100644
+--- a/tools/m0/video.c
++++ b/tools/m0/video.c
+@@ -367,8 +367,36 @@ static void poll_input(void)
+     { extern int mod_show_pad; if (mod_show_pad) pad_raw(); }
+ }
+ 
++/* Opt-in device evidence; no simulation or timing changes. */
++static void trace_frame(Uint64 begin, Uint64 presented)
++{
++    static Uint64 last, frames, render_ticks, pace_ticks;
++    Uint64 now;
++    double frequency, elapsed;
++    u32 state;
++    if (!getenv("RR_TRACE")) return;
++    now = SDL_GetPerformanceCounter();
++    if (!last) { last = now; return; }
++    frames++;
++    render_ticks += presented - begin;
++    pace_ticks += now - presented;
++    frequency = (double)SDL_GetPerformanceFrequency();
++    elapsed = (now - last) / frequency;
++    if (elapsed < 5.0) return;
++    __builtin_memcpy(&state, RAM + 0x1D34F8, sizeof(state));
++    printf("metric: state=%u seconds=%.3f frames=%llu fps=%.2f frame_ms=%.2f present_ms=%.2f pace_ms=%.2f\n",
++           state, elapsed, (unsigned long long)frames, frames / elapsed,
++           elapsed * 1000.0 / frames, render_ticks * 1000.0 / frequency / frames,
++           pace_ticks * 1000.0 / frequency / frames);
++    { void rr_profile_report(double) __attribute__((weak));
++      if (rr_profile_report) rr_profile_report(elapsed); }
++    fflush(stdout);
++    last = now; frames = render_ticks = pace_ticks = 0;
++}
++
+ void video_image(const u16 *vram, int x, int y, int w, int h)
+ {
++    Uint64 begin = SDL_GetPerformanceCounter(), presented;
+     void *pixels;
+     int pitch, i, j;
+     if (!renderer) return;
+@@ -403,7 +431,9 @@ void video_image(const u16 *vram, int x, int y, int w, int h)
+     SDL_RenderCopy(renderer, texture, NULL, NULL);
+     SDL_RenderPresent(renderer);
+     poll_input();
++    presented = SDL_GetPerformanceCounter();
+     pace();
++    trace_frame(begin, presented);
+ }
+ 
+ u32 video_pad(void) { return buttons; }

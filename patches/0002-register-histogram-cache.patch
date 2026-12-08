@@ -1,0 +1,38 @@
+diff --git a/tools/m0/hw.c b/tools/m0/hw.c
+index 45a6877..3bedaac 100644
+--- a/tools/m0/hw.c
++++ b/tools/m0/hw.c
+@@ -626,6 +626,11 @@ u32 hw_irq_addr[64]; unsigned long hw_irq_cnt[64]; int hw_irq_n;
+ 
+ static void note(u32 p, int write)
+ {
++    /* Register polling dominates this diagnostic histogram on H700. Cache
++       the index, not the count: collisions fall back to the original search
++       and first-seen order and all read/write counts remain unchanged. */
++    static unsigned short slots[256];
++    unsigned slot = (p >> 2) & 255;
+     int i;
+     if (in_irq_flag) {
+         for (i = 0; i < hw_irq_n; i++)
+@@ -633,10 +638,20 @@ static void note(u32 p, int write)
+         if (hw_irq_n < 64) { hw_irq_addr[hw_irq_n] = p; hw_irq_cnt[hw_irq_n++] = 1; }
+     }
+ done:;
++    i = (int)slots[slot] - 1;
++    if (i >= 0 && hw_addr[i] == p) {
++        if (write) hw_wcnt[i]++; else hw_rcnt[i]++;
++        return;
++    }
+     for (i = 0; i < hw_naddr; i++)
+-        if (hw_addr[i] == p) { if (write) hw_wcnt[i]++; else hw_rcnt[i]++; return; }
++        if (hw_addr[i] == p) {
++            slots[slot] = i + 1;
++            if (write) hw_wcnt[i]++; else hw_rcnt[i]++;
++            return;
++        }
+     if (hw_naddr < HWN) {
+         hw_addr[hw_naddr] = p;
++        slots[slot] = hw_naddr + 1;
+         if (write) hw_wcnt[hw_naddr]++; else hw_rcnt[hw_naddr]++;
+         hw_naddr++;
+     }
