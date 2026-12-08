@@ -1,0 +1,91 @@
+--- a/tools/m0/gpu.c
++++ b/tools/m0/gpu.c
+@@ -83,27 +83,37 @@
+ }
+ 
+ /* --- reading a texel ---------------------------------------------------- */
+-static int tex_lookup(int u, int v, u32 tp, u32 clut, u16 *out)
+-{
+-    int bx = (int)(tp & 0xF) * 64;
+-    int by = (int)((tp >> 4) & 1) * 256;
+-    int depth = (int)((tp >> 7) & 3);
+-    int cx = (int)(clut & 0x3F) * 16;
+-    int cy = (int)((clut >> 6) & 0x1FF);
++struct tex_sampler {
++    unsigned page_x, page_y, depth, palette_x, palette_y;
++    unsigned u_keep, v_keep, u_bits, v_bits;
++};
++
++static inline struct tex_sampler tex_setup(u32 tp, u32 clut)
++{
++    return (struct tex_sampler) {
++        (tp & 15u) << 6, (tp & 16u) << 4, (tp >> 7) & 3u,
++        (clut & 63u) << 4, (clut >> 6) & 511u,
++        255u ^ ((unsigned)tw_mx << 3), 255u ^ ((unsigned)tw_my << 3),
++        (unsigned)(tw_ox & tw_mx) << 3, (unsigned)(tw_oy & tw_my) << 3,
++    };
++}
++
++static inline int tex_lookup(int u, int v, const struct tex_sampler *s, u16 *out)
++{
+     u16 t;
+-    u = (u & ~(tw_mx * 8)) | ((tw_ox & tw_mx) * 8);
+-    v = (v & ~(tw_my * 8)) | ((tw_oy & tw_my) * 8);
+-    u &= 255; v &= 255;
+-    if (depth == 0) {                       /* sixteen colours */
+-        u16 w = vram_get(bx + (u >> 2), by + v);
+-        int idx = (w >> ((u & 3) * 4)) & 0xF;
+-        t = vram_get(cx + idx, cy);
+-    } else if (depth == 1) {                /* two hundred and fifty-six */
+-        u16 w = vram_get(bx + (u >> 1), by + v);
+-        int idx = (w >> ((u & 1) * 8)) & 0xFF;
+-        t = vram_get(cx + idx, cy);
++    unsigned x = ((unsigned)u & s->u_keep) | s->u_bits;
++    unsigned y = ((unsigned)v & s->v_keep) | s->v_bits;
++    const u16 *row = VRAM + ((s->page_y + y) << 10);
++    if (s->depth == 0) {                     /* sixteen colours */
++        unsigned w = row[(s->page_x + (x >> 2)) & 1023u];
++        unsigned idx = (w >> ((x & 3u) << 2)) & 15u;
++        t = VRAM[(s->palette_y << 10) | ((s->palette_x + idx) & 1023u)];
++    } else if (s->depth == 1) {              /* two hundred and fifty-six */
++        unsigned w = row[(s->page_x + (x >> 1)) & 1023u];
++        unsigned idx = (w >> ((x & 1u) << 3)) & 255u;
++        t = VRAM[(s->palette_y << 10) | ((s->palette_x + idx) & 1023u)];
+     } else {                                /* direct colour */
+-        t = vram_get(bx + u, by + v);
++        t = row[(s->page_x + x) & 1023u];
+     }
+     /* Absolute black is transparent: that is the hardware's convention, and
+        without it the scenery draws over a solid black field. */
+@@ -158,6 +168,8 @@
+     const int constant_color = !shaded ||
+         (a.r == b.r && a.r == c.r && a.g == b.g && a.g == c.g && a.b == b.b && a.b == c.b);
+     const int neutral_color = constant_color && a.r == 128 && a.g == 128 && a.b == 128;
++
++    const struct tex_sampler sampler = tex_setup(tp, clut);
+ 
+     for (y = miny; y <= maxy; y++, row0 += dy0, row1 += dy1, row2 += dy2) {
+         long w0 = row0, w1 = row1, w2 = row2;
+@@ -176,7 +188,7 @@
+                 int tu = tri_div(w1 * a.u + w2 * b.u + w0 * c.u, area, reciprocal);
+                 int tv = tri_div(w1 * a.v + w2 * b.v + w0 * c.v, area, reciprocal);
+                 u16 t;
+-                if (!tex_lookup(tu, tv, tp, clut, &t)) continue;
++                if (!tex_lookup(tu, tv, &sampler, &t)) continue;
+                 if (!neutral_color) {
+                     int mr = constant_color ? a.r : tri_div(w1 * a.r + w2 * b.r + w0 * c.r, area, reciprocal);
+                     int mg = constant_color ? a.g : tri_div(w1 * a.g + w2 * b.g + w0 * c.g, area, reciprocal);
+@@ -259,11 +271,12 @@
+     else { w = h = 16; }
+     if (w > 1024) w = 1024;
+     if (h > 512) h = 512;
++    const struct tex_sampler sampler = tex_setup(texpage, clut);
+     for (j = 0; j < h; j++)
+         for (i = 0; i < w; i++) {
+             if (tex) {
+                 u16 t;
+-                if (!tex_lookup(bu + i, bv + j, texpage, clut, &t)) continue;
++                if (!tex_lookup(bu + i, bv + j, &sampler, &t)) continue;
+                 put_pixel(x + i, y + j, t, semi && (t & 0x8000), mode);
+             } else {
+                 put_pixel(x + i, y + j, to15(col), semi, mode);

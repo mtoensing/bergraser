@@ -1,0 +1,49 @@
+--- a/tools/m0/hw.c
++++ b/tools/m0/hw.c
+@@ -575,7 +575,6 @@
+ }
+ 
+-void cd_tick(void)
+-{
+-    cd_audio_feed();
++static void cd_advance(void)
++{
+     if (!cd_pend || --cd_delay > 0) return;
+     {
+@@ -595,4 +594,22 @@
+         if (cd_reading && nxt == 1) { cd_pend = 1; cd_delay = 1; }
+     }
++}
++
++/* Keep regular frame/dispatch ticks servicing audio unconditionally. MMIO
++ * polling also advances CD command replies every time, but sampling the host
++ * audio queue on every I_STAT read needlessly takes the SDL queue lock many
++ * times between sectors. A separate divider reduces that contention without
++ * delaying CD replies, changing the queue target, or changing the mixer. */
++void cd_tick(void)
++{
++    cd_audio_feed();
++    cd_advance();
++}
++
++static inline void cd_poll(void)
++{
++    static unsigned polls;
++    if ((++polls & 255u) == 0) cd_audio_feed();
++    cd_advance();
+ }
+ 
+@@ -667,5 +684,5 @@
+     hw_reads++;
+     note(p, 0);
+-    if (!in_irq_flag) cd_tick();
++    if (!in_irq_flag) cd_poll();
+     /* Deliver here, and not only on GPU status: the drive's waiting loop
+        reads only its own register. Pacing time on the GPU amounted to
+@@ -718,5 +735,5 @@
+     hw_writes++;
+     note(p, 1);
+-    if (!in_irq_flag) cd_tick();
++    if (!in_irq_flag) cd_poll();
+     switch (p) {
+     case 0x1F801800: case 0x1F801801:

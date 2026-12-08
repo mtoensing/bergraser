@@ -1,0 +1,114 @@
+--- a/tools/m0/gpu.c
++++ b/tools/m0/gpu.c
+@@ -116,9 +116,18 @@
+ /* --- interpolating a triangle -------------------------------------------- */
+ struct vtx { int x, y; int r, g, b; int u, v; };
+ 
++/* Inside a triangle, n <= 255*area. The upward-rounded reciprocal adds
++ * less than n/2^48 to n/area. With area <= 2^20 this is strictly less
++ * than 1/area, so it cannot change the integer quotient. The product
++ * fits in 64 bits. Fall back to the original division for huge input. */
++static inline int tri_div(u64 n, u64 area, u64 reciprocal)
++{
++    return reciprocal ? (int)((n * reciprocal) >> 48) : (int)(n / area);
++}
++
+ static void tri(struct vtx a, struct vtx b, struct vtx c,
+                 int textured, int shaded, int semi, int mode,
+-                u32 tp, u32 clut, int blended)
++                u32 tp, u32 clut)
+ {
+     int minx, maxx, miny, maxy, x, y;
+     long area = (long)(b.x - a.x) * (c.y - a.y) - (long)(c.x - a.x) * (b.y - a.y);
+@@ -137,38 +146,60 @@
+        it would cost minutes without showing anything true. */
+     if (maxx - minx > 1024 || maxy - miny > 512) return;
+ 
+-    for (y = miny; y <= maxy; y++) {
+-        for (x = minx; x <= maxx; x++) {
+-            long w0 = (long)(b.x - a.x) * (y - a.y) - (long)(x - a.x) * (b.y - a.y);
+-            long w1 = (long)(c.x - b.x) * (y - b.y) - (long)(x - b.x) * (c.y - b.y);
+-            long w2 = (long)(a.x - c.x) * (y - c.y) - (long)(x - c.x) * (a.y - c.y);
++    if (minx > maxx || miny > maxy) return;
++
++    const u64 one = (u64)1 << 48;
++    const u64 reciprocal = area <= (1L << 20) ? (one + area - 1) / area : 0;
++    const int dx0 = a.y - b.y, dx1 = b.y - c.y, dx2 = c.y - a.y;
++    const int dy0 = b.x - a.x, dy1 = c.x - b.x, dy2 = a.x - c.x;
++    long row0 = (long)dy0 * (miny - a.y) + (long)dx0 * (minx - a.x);
++    long row1 = (long)dy1 * (miny - b.y) + (long)dx1 * (minx - b.x);
++    long row2 = (long)dy2 * (miny - c.y) + (long)dx2 * (minx - c.x);
++    const int constant_color = !shaded ||
++        (a.r == b.r && a.r == c.r && a.g == b.g && a.g == c.g && a.b == b.b && a.b == c.b);
++    const int neutral_color = constant_color && a.r == 128 && a.g == 128 && a.b == 128;
++
++    for (y = miny; y <= maxy; y++, row0 += dy0, row1 += dy1, row2 += dy2) {
++        long w0 = row0, w1 = row1, w2 = row2;
++        u16 *dst = VRAM + (y << 10);
++        int hit = 0;
++        for (x = minx; x <= maxx; x++, w0 += dx0, w1 += dx1, w2 += dx2) {
+             u16 col;
+-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
++            /* The intersection of a scanline with a triangle is contiguous. */
++            if ((w0 | w1 | w2) < 0) {
++                if (hit) break;
++                continue;
++            }
++            hit = 1;
+             /* w1 weights a, w2 weights b, w0 weights c */
+             if (textured) {
+-                int tu = (int)((w1 * a.u + w2 * b.u + w0 * c.u) / area);
+-                int tv = (int)((w1 * a.v + w2 * b.v + w0 * c.v) / area);
++                int tu = tri_div(w1 * a.u + w2 * b.u + w0 * c.u, area, reciprocal);
++                int tv = tri_div(w1 * a.v + w2 * b.v + w0 * c.v, area, reciprocal);
+                 u16 t;
+                 if (!tex_lookup(tu, tv, tp, clut, &t)) continue;
+-                if (blended) {
+-                    /* The colour modulates the texture: 0x80 leaves it as is. */
+-                    int mr = (int)((w1 * a.r + w2 * b.r + w0 * c.r) / area);
+-                    int mg = (int)((w1 * a.g + w2 * b.g + w0 * c.g) / area);
+-                    int mb = (int)((w1 * a.b + w2 * b.b + w0 * c.b) / area);
++                if (!neutral_color) {
++                    int mr = constant_color ? a.r : tri_div(w1 * a.r + w2 * b.r + w0 * c.r, area, reciprocal);
++                    int mg = constant_color ? a.g : tri_div(w1 * a.g + w2 * b.g + w0 * c.g, area, reciprocal);
++                    int mb = constant_color ? a.b : tri_div(w1 * a.b + w2 * b.b + w0 * c.b, area, reciprocal);
+                     int r = ((t & 31) * mr) >> 7, g = (((t >> 5) & 31) * mg) >> 7,
+                         bl = (((t >> 10) & 31) * mb) >> 7;
+                     if (r > 31) r = 31; if (g > 31) g = 31; if (bl > 31) bl = 31;
+                     t = (u16)(r | (g << 5) | (bl << 10) | (t & 0x8000));
+                 }
+-                put_pixel(x, y, t, semi && (t & 0x8000), mode);
++                col = t;
+             } else {
+-                int r = (int)((w1 * a.r + w2 * b.r + w0 * c.r) / area);
+-                int g = (int)((w1 * a.g + w2 * b.g + w0 * c.g) / area);
+-                int bl = (int)((w1 * a.b + w2 * b.b + w0 * c.b) / area);
+-                (void)shaded;
++                int r = constant_color ? a.r : tri_div(w1 * a.r + w2 * b.r + w0 * c.r, area, reciprocal);
++                int g = constant_color ? a.g : tri_div(w1 * a.g + w2 * b.g + w0 * c.g, area, reciprocal);
++                int bl = constant_color ? a.b : tri_div(w1 * a.b + w2 * b.b + w0 * c.b, area, reciprocal);
+                 col = (u16)((r >> 3) | ((g >> 3) << 5) | ((bl >> 3) << 10));
+-                put_pixel(x, y, col, semi, mode);
+             }
++            /* The bounding box is already clipped by E3/E4. Opaque output
++             * needs no destination read unless testing the mask bit. */
++            if (mask_test && (dst[x] & 0x8000)) continue;
++            if (semi && (!textured || (col & 0x8000))) col = blend(dst[x], col, mode);
++            if (mask_set) col |= 0x8000;
++            g_pixels++;
++            dst[x] = col;
+         }
+     }
+ }
+@@ -263,9 +294,9 @@
+         v[i] = mkv(xy, c, uv);
+     }
+     if (tex && !blended) { for (i = 0; i < quad; i++) { v[i].r = v[i].g = v[i].b = 0x80; } }
+-    tri(v[0], v[1], v[2], tex, sh, semi, (int)((tp >> 5) & 3), tp, clut, tex);
++    tri(v[0], v[1], v[2], tex, sh, semi, (int)((tp >> 5) & 3), tp, clut);
+     if (quad == 4)
+-        tri(v[1], v[2], v[3], tex, sh, semi, (int)((tp >> 5) & 3), tp, clut, tex);
++        tri(v[1], v[2], v[3], tex, sh, semi, (int)((tp >> 5) & 3), tp, clut);
+ }
+ 
+ static void draw_line(u32 op)

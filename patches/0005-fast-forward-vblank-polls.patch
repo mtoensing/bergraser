@@ -1,0 +1,74 @@
+--- a/tools/recomp.py
++++ b/tools/recomp.py
+@@ -228,4 +228,21 @@
+ 
+ 
++def vblank_poll_base(words, i):
++    """Recognize lw; nop; andi 1; beq back; nop, with no writes to the base."""
++    if i + 5 > len(words):
++        return None
++    load, load_delay, mask, branch, branch_delay = words[i:i + 5]
++    base = (load >> 21) & 31
++    value = (load >> 16) & 31
++    if (load >> 26 != 35 or load & 0xFFFF or not value or value == base
++            or load_delay or branch_delay):
++        return None
++    if mask != ((12 << 26) | (value << 21) | (value << 16) | 1):
++        return None
++    if branch != ((4 << 26) | (value << 21) | 0xFFFC):
++        return None
++    return base
++
++
+ def translate(name, base, words):
+     """Translates a sequence of words into a C function."""
+@@ -303,4 +320,8 @@
+             close_block()
+             out.append(f"L_{pc:08X}:;")
++            poll_base = vblank_poll_base(words, i)
++            if poll_base is not None and not any(
++                    pc + k * 4 in labels for k in range(1, 5)):
++                out.append(f"    hw_skip_vblank_poll({r(poll_base)}, 5);")
+             open_block()
+         w = words[i]
+--- a/tools/m0/rt.h
++++ b/tools/m0/rt.h
+@@ -18,4 +18,5 @@
+ u32 psx_syscall(u32, u32, u32, u32);
+ 
++void hw_skip_vblank_poll(u32 address, unsigned step);
+ u32  hw_read32(u32 phys);
+ u32  hw_read16(u32 phys);
+--- a/tools/m0/hw.c
++++ b/tools/m0/hw.c
+@@ -642,4 +642,30 @@
+     }
+ }
++/* The compiler only calls this before a load/bit-test/backedge with no
++ * other effects. It can skip empty I_STAT polls up to (not across) the
++ * next virtual VBlank. Keep the final iteration and original interrupt
++ * delivery; a CD reply or other pending interrupt can invalidate a skip. */
++void hw_skip_vblank_poll(u32 address, unsigned step)
++{
++    const u32 p = 0x1F801070;
++    if (PHYS(address) != p || in_irq_flag || (istat & IRQ_VBLANK) ||
++        (istat & imask) || cd_pend || g_cycles >= g_deadline)
++        return;
++
++    unsigned long count = (g_deadline - g_cycles - 1) / step;
++    if (!count) return;
++    g_cycles += (unsigned long long)count * step;
++    hw_reads += count;
++
++    /* Count skipped reads as if executed, including first-seen ordering. */
++    note(p, 0);
++    for (int i = 0; i < hw_naddr; i++) {
++        if (hw_addr[i] == p) {
++            hw_rcnt[i] += count - 1;
++            break;
++        }
++    }
++}
++
+ static u32 vblank_counter;
+ unsigned long g_vblanks;
