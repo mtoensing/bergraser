@@ -4,6 +4,7 @@
 #include <SDL2/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "live-gpu.h"
 
 enum {MAX_THREADS=4};
@@ -14,10 +15,11 @@ static SDL_Thread *workers[MAX_THREADS-1];
 static SDL_mutex *lock;
 static SDL_cond *wake,*all_done;
 static SDL_atomic_t next_band;
-static int generation,quit,working, worker_count;
+static int generation,quit,working, worker_count, reverse;
 static const struct rr_native_triangle *batch;
 static int batch_count,top_row,bottom_row;
-static unsigned long counts[MAX_THREADS][2];
+static unsigned long counts[MAX_THREADS][3];
+unsigned long rr_parallel_occluded;
 
 static inline int extent(long w,int dx,int width,int *lo,int *hi)
 {
@@ -33,10 +35,8 @@ static inline int extent(long w,int dx,int width,int *lo,int *hi)
     }
     return 1;
 }
-static inline u16 sample(int u,int v,int px,int py,int cx,int cy,int depth,int mx,int my,int ox,int oy)
+static inline u16 sample(unsigned x,unsigned y,int px,int py,int cx,int cy,int depth)
 {
-    unsigned x=(((unsigned)u&~(mx*8u))|(unsigned)(mx&ox)*8u)&255u;
-    unsigned y=(((unsigned)v&~(my*8u))|(unsigned)(my&oy)*8u)&255u;
     const u16 *row=VRAM+((py+y)<<10);
     if(depth==0){
         unsigned index=(row[(px+(x>>2))&1023u]>>((x&3u)<<2))&15u;
@@ -51,7 +51,7 @@ static inline u16 sample(int u,int v,int px,int py,int cx,int cy,int depth,int m
 static inline unsigned limit31(unsigned x){return x<31u?x:31u;}
 
 static void render(const struct rr_native_triangle *t,int start,int stop,
-                   unsigned long *full,unsigned long *empty)
+                   unsigned long *full,unsigned long *empty,unsigned long *occluded,u32 *seen)
 {
     const struct rr_vertex a=t->points[0],b=t->points[1],c=t->points[2];
     int miny=t->miny>start?t->miny:start;
@@ -74,48 +74,82 @@ static void render(const struct rr_native_triangle *t,int start,int stop,
     #define CHANNEL(field) (dx1*a.field+dx2*b.field+dx0*c.field)
     const int du=CHANNEL(u),dv=CHANNEL(v),dr=CHANNEL(r),dg=CHANNEL(g),db=CHANNEL(b);
     #undef CHANNEL
+    /* Multiplication in the same unsigned 64-bit ring is distributive.
+     * Starting a new row from the exact numerator preserves all quotients. */
+    const u64 step_u=(u64)du*reciprocal,step_v=(u64)dv*reciprocal,
+              step_r=(u64)dr*reciprocal,step_g=(u64)dg*reciprocal,step_b=(u64)db*reciprocal;
+    const unsigned xmask=255u&~(t->mx*8u),ymask=255u&~(t->my*8u);
+    const unsigned xbits=(unsigned)(t->mx&t->ox)*8u,ybits=(unsigned)(t->my&t->oy)*8u;
+    const u32 epoch=rr_gpu_epoch;
+    int opaque=0;
+    if(seen&&depth==0){
+        /* Texture and CLUT reads are immutable for this entire batch. All
+         * palette words nonzero proves no texture sample can be transparent. */
+        const u16 *pal=VRAM+(cy<<10)+cx;
+        opaque=1;
+        for(int i=0;i<16;i++)if(!pal[i]){opaque=0;break;}
+    }
     for(int y=miny;y<=maxy;y++,row0+=dy0,row1+=dy1,row2+=dy2){
         int lo=0,hi=width;
         if(!extent(row0,dx0,width,&lo,&hi)||!extent(row1,dx1,width,&lo,&hi)||
            !extent(row2,dx2,width,&lo,&hi))continue;
         long w0=row0+lo*dx0,w1=row1+lo*dx1,w2=row2+lo*dx2;
         #define START(field) (w1*a.field+w2*b.field+w0*c.field)
-        long u=START(u),v=START(v),r=START(r),g=START(g),bl=START(b);
+        u64 u=(u64)START(u)*reciprocal,v=(u64)START(v)*reciprocal,
+            r=(u64)START(r)*reciprocal,g=(u64)START(g)*reciprocal,bl=(u64)START(b)*reciprocal;
         #undef START
         u16 *dst=VRAM+(y<<10),*owners=rr_gpu_owners+(y<<10);
-        u32 *tiles=rr_gpu_tiles+(y>>5)*32;
-        for(int x=minx+lo;x<=minx+hi;x++,u+=du,v+=dv,r+=dr,g+=dg,bl+=db){
-            unsigned tu=((u64)u*reciprocal)>>48;
-            unsigned tv=((u64)v*reciprocal)>>48;
-            u16 color=sample(tu,tv,px,py,cx,cy,depth,t->mx,t->my,t->ox,t->oy);
+        u32 touched=0;
+        u32 *covered=seen?seen+(y-start)*32:NULL;
+        for(int x=minx+lo;x<=minx+hi;x++,u+=step_u,v+=step_v,r+=step_r,g+=step_g,bl+=step_b){
+            unsigned tile=(unsigned)x>>5,bit=1u<<(x&31);
+            const int covered_before=covered&&(covered[tile]&bit)!=0;
+            if(covered_before&&opaque){(*full)++;(*occluded)++;continue;}
+            unsigned tu=((unsigned)(u>>48)&xmask)|xbits;
+            unsigned tv=((unsigned)(v>>48)&ymask)|ybits;
+            u16 color=sample(tu,tv,px,py,cx,cy,depth);
             if(!color){(*empty)++;continue;}
+            (*full)++;
+            if(covered_before){(*occluded)++;continue;}
+            if(covered)covered[tile]|=bit;
             if(!neutral){
-                unsigned cr=flat?(unsigned)a.r:((u64)r*reciprocal)>>48;
-                unsigned cg=flat?(unsigned)a.g:((u64)g*reciprocal)>>48;
-                unsigned cb=flat?(unsigned)a.b:((u64)bl*reciprocal)>>48;
+                unsigned cr=flat?(unsigned)a.r:(unsigned)(r>>48);
+                unsigned cg=flat?(unsigned)a.g:(unsigned)(g>>48);
+                unsigned cb=flat?(unsigned)a.b:(unsigned)(bl>>48);
                 color=(color&32768u)|limit31((color&31u)*cr>>7)|
                     (limit31(((color>>5)&31u)*cg>>7)<<5)|
                     (limit31(((color>>10)&31u)*cb>>7)<<10);
             }
             dst[x]=color;
-            if(ownership){owners[x]=t->owner;tiles[x>>5]=rr_gpu_epoch;}
-            (*full)++;
+            if(ownership){owners[x]=t->owner;touched|=1u<<tile;}
+        }
+        u32 *tiles=rr_gpu_tiles+(y>>5)*32;
+        while(touched){
+            unsigned tile=(unsigned)__builtin_ctz(touched);
+            tiles[tile]=epoch;
+            touched&=touched-1;
         }
     }
 }
 
 static void run(int id)
 {
-    unsigned long full=0,empty=0;
+    unsigned long full=0,empty=0,occluded=0;
+    u32 seen[32*32];
     for(;;){
         int y=top_row+32*SDL_AtomicAdd(&next_band,1);
         if(y>bottom_row)break;
         int stop=y+31<bottom_row?y+31:bottom_row;
-        for(int i=0;i<batch_count;i++)
+        if(reverse){
+            memset(seen,0,sizeof seen);
+            for(int i=batch_count-1;i>=0;i--)
+                if(batch[i].miny<=stop&&batch[i].maxy>=y)
+                    render(&batch[i],y,stop,&full,&empty,&occluded,seen);
+        }else for(int i=0;i<batch_count;i++)
             if(batch[i].miny<=stop&&batch[i].maxy>=y)
-                render(&batch[i],y,stop,&full,&empty);
+                render(&batch[i],y,stop,&full,&empty,&occluded,NULL);
     }
-    counts[id][0]=full;counts[id][1]=empty;
+    counts[id][0]=full;counts[id][1]=empty;counts[id][2]=occluded;
 }
 static int worker(void *arg)
 {
@@ -150,7 +184,9 @@ int rr_parallel_init(int total)
     if(total<2||total>MAX_THREADS)return 0;
     lock=SDL_CreateMutex();wake=SDL_CreateCond();all_done=SDL_CreateCond();
     if(!lock||!wake||!all_done){rr_parallel_close();return 0;}
-    quit=0;generation=0;
+    quit=0;generation=0;rr_parallel_occluded=0;
+    const char *opt=getenv("RR_NATIVE_REVERSE");
+    reverse=opt&&strcmp(opt,"1")==0;
     for(int i=1;i<total;i++){
         workers[i-1]=SDL_CreateThread(worker,"Bergraser native raster",(void*)(intptr_t)i);
         if(!workers[i-1]){rr_parallel_close();return 0;}
@@ -171,7 +207,9 @@ int rr_parallel_draw(const struct rr_native_triangle *items,int n,int top,int bo
     while(working)SDL_CondWait(all_done,lock);
     SDL_UnlockMutex(lock);
     unsigned long full=0,empty=0;
-    for(int i=0;i<=worker_count;i++){full+=counts[i][0];empty+=counts[i][1];}
+    for(int i=0;i<=worker_count;i++){
+        full+=counts[i][0];empty+=counts[i][1];rr_parallel_occluded+=counts[i][2];
+    }
     g_pixels+=full;tex_full+=full;tex_empty+=empty;
     return 1;
 }

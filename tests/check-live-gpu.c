@@ -49,7 +49,10 @@ int main(void)
     assert(mat->channels[0][0]*12+mat->channels[0][1]*16+mat->channels[0][2]==10.0f);
     assert(mat->channels[1][0]*12+mat->channels[1][1]*16+mat->channels[1][2]==12.0f);
     assert(mat->channels[3][0]==0.0f && mat->channels[3][1]==0.0f && mat->channels[3][2]==128.0f);
-    assert((mat->texture_state[3]>>2)==480);
+    assert(((mat->texture_state[3]>>2)&511)==480);
+    require_vram(1008,504,40,16);
+    assert(needed_vram[15]==((1u<<31)|1u));
+    assert(needed_vram[0]==needed_vram[15]);
     puts("live GPU owner, wrapped source, per-slot dirty history and affine planes passed");
     return 0;
 }

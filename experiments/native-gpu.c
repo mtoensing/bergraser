@@ -438,8 +438,12 @@ void rr_native_flush(void)
     if(use_parallel)memset(reads,0,sizeof reads);
     left=1024;top=512;right=bottom=0;
     if(report&&stat_batches+stat_fallback>=120){
-        printf("native %s deferred: accelerated_tri=%u cpu_tri=%u batches=%u fallback=%u backend_ms=%.2f tiled_refs=%llu\n",
-               use_parallel?"parallel CPU":"GPU",stat_gpu,stat_cpu,stat_batches,stat_fallback,stat_gpu_ms,(unsigned long long)stat_tiles);
+        static unsigned long reported_occluded;
+        extern unsigned long rr_parallel_occluded;
+        printf("native %s deferred: accelerated_tri=%u cpu_tri=%u batches=%u fallback=%u backend_ms=%.2f tiled_refs=%llu occluded=%lu\n",
+               use_parallel?"parallel CPU":"GPU",stat_gpu,stat_cpu,stat_batches,stat_fallback,stat_gpu_ms,
+               (unsigned long long)stat_tiles,rr_parallel_occluded-reported_occluded);
+        reported_occluded=rr_parallel_occluded;
         stat_batches=stat_fallback=stat_gpu=stat_cpu=0;stat_tiles=0;stat_gpu_ms=0;
     }
 }

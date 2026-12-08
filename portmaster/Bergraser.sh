@@ -20,6 +20,16 @@ export HZ="${HZ:-30}"
 export LATENCY="${LATENCY:-80}"
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-mali}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run}"
+
+# Instrumentation and synthetic input are not part of this playable build.
+# Keep the controller mapping from PortMaster. HZ=30 above remains the
+# non-race cap; active motion/renderer uses a scoped 60 update target.
+export RR_EXPERIMENTAL_SUBSTEP=1
+export RR_PHASE_LOCK=1
+export RR_LIVE_GPU=1
+export RR_GPU_OWNER=1
+export RR_GPU_NATIVE=1
+export RR_NATIVE_THREADS=4
 for item in data/PSX.EXE data/data.iso ridge.aarch64; do
   [ -f "$item" ] || { echo "Missing: $item" >>log.txt; exit 2; }
 done

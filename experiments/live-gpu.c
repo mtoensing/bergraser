@@ -34,7 +34,7 @@ _Static_assert(sizeof(struct owner_material)==160,
                "layout must match std430 arrays of vec4 and ivec4");
 static struct owner_material owner_batch[MAX_TRI+1];
 static unsigned slot;
-static u32 pending_vram[SLOTS][16];
+static u32 pending_vram[SLOTS][16], needed_vram[16];
 static unsigned synced[SLOTS];
 static int trace, capture_at, finished_n, captured, swap_diag;
 static u8 native_capture[640*480*4], composed_capture[640*480*4];
@@ -96,26 +96,28 @@ static const char *owner_fs =
     "return vec4(vec3((z<<3)|(z>>2))/255.,1.);}"
     "void main(){vec2 point=vec2(gl_FragCoord.x,float(display.y)-gl_FragCoord.y);"
     "vec2 native=point*vec2(shape)/vec2(display);ivec2 cell=ivec2(native);"
-    "uint fallback=word(origin+cell); uint id=texelFetch(owner_map,cell,0).r;"
-    "if(id==0u||id>=num_owners){out_color=decode(fallback);return;}"
+    "uint id=texelFetch(owner_map,cell,0).r;"
+    "if(id==0u||id>=num_owners){out_color=decode(word(origin+cell));return;}"
     "ivec4 page=data[id].page;"
     "ivec4 state=data[id].state;"
-    "if(page.w<0){out_color=decode(fallback);return;}"
-    "int depth=page.w&3,pal_y=page.w>>2;"
+    "if(page.w<0){out_color=decode(word(origin+cell));return;}"
+    "int depth=page.w&3,pal_y=(page.w>>2)&511,shade=page.w>>16;"
     "vec3 q=vec3(native+vec2(origin)-vec2(.5),1.);"
     "if(min(min(dot(data[id].edge[0].xyz,q),dot(data[id].edge[1].xyz,q)),dot(data[id].edge[2].xyz,q))<0.)"
-    "{out_color=decode(fallback);return;}"
+    "{out_color=decode(word(origin+cell));return;}"
     "ivec2 t=((ivec2(floor(vec2(dot(data[id].channels[0].xyz,q),dot(data[id].channels[1].xyz,q))))&~state.xy)|state.zw)&255;"
     "uint v;if(depth==0){uint w=word(page.xy+ivec2(t.x>>2,t.y));"
     "v=word(ivec2(page.z+int((w>>((t.x&3)*4))&15u),pal_y));}"
     "else if(depth==1){uint w=word(page.xy+ivec2(t.x>>1,t.y));"
     "v=word(ivec2(page.z+int((w>>((t.x&1)*8))&255u),pal_y));}"
     "else{v=word(page.xy+t);}"
-    "if(v==0u){out_color=decode(fallback);return;}"
+    "if(v==0u){out_color=decode(word(origin+cell));return;}"
     "uvec3 z=uvec3(v,v>>5,v>>10)&31u;"
-    "uvec3 tint=uvec3(clamp(floor(vec3(dot(data[id].channels[2].xyz,q),dot(data[id].channels[3].xyz,q),"
-    "dot(data[id].channels[4].xyz,q))),vec3(0.),vec3(255.)));"
-    "z=min((z*tint)>>7,uvec3(31u));"
+    "if(shade!=2){vec3 shade_value=shade==1?"
+    "vec3(data[id].channels[2].z,data[id].channels[3].z,data[id].channels[4].z):"
+    "vec3(dot(data[id].channels[2].xyz,q),dot(data[id].channels[3].xyz,q),dot(data[id].channels[4].xyz,q));"
+    "uvec3 tint=uvec3(clamp(floor(shade_value),vec3(0.),vec3(255.)));"
+    "z=min((z*tint)>>7,uvec3(31u));}"
     "out_color=vec4(vec3((z<<3)|(z>>2))/255.,1.);}";
 
 static GLuint shader(GLenum kind, const char *src)
@@ -206,12 +208,19 @@ void rr_gpu_tri(struct rr_vertex a, struct rr_vertex b, struct rr_vertex c,
     *t=(struct triangle){{a,b,c},rr_gpu_epoch-1,tp,clut,mx*8,my*8,(ox&mx)*8,(oy&my)*8};
     rr_gpu_owner=++count;
 }
+static u32 last_write(int x,int y,int w,int h)
+{
+    u32 latest=0;
+    for (int j=(y>>5);j<=((y+h-1)>>5);j++)
+        for (int i=(x>>5);i<=((x+w-1)>>5);i++){
+            u32 epoch=rr_gpu_tiles[(j&15)*32+(i&31)];
+            if(epoch>latest)latest=epoch;
+        }
+    return latest;
+}
 static int changed(int x,int y,int w,int h,u32 cutoff)
 {
-    for (int j=(y>>5);j<=((y+h-1)>>5);j++)
-        for (int i=(x>>5);i<=((x+w-1)>>5);i++)
-            if (rr_gpu_tiles[(j&15)*32+(i&31)]>cutoff) return 1;
-    return 0;
+    return last_write(x,y,w,h)>cutoff;
 }
 static void build_material(const struct triangle *t,unsigned id,int px,int py,int cx,int cy,int depth)
 {
@@ -234,14 +243,26 @@ static void build_material(const struct triangle *t,unsigned id,int px,int py,in
             m->channels[j][k]=(float)((v[j][0]*edge[1][k]+v[j][1]*edge[2][k]+v[j][2]*edge[0][k])/area);
         m->channels[j][3]=0.f;
     }
-    int state[8]={px,py,cx,(cy<<2)|depth,t->mask_x,t->mask_y,t->bits_x,t->bits_y};
+    int flat=a->r==b->r && a->r==c->r && a->g==b->g && a->g==c->g && a->b==b->b && a->b==c->b;
+    int shade=flat?(a->r==128&&a->g==128&&a->b==128?2:1):0;
+    int state[8]={px,py,cx,(cy<<2)|depth|(shade<<16),t->mask_x,t->mask_y,t->bits_x,t->bits_y};
     memcpy(m->texture_state,state,sizeof state);
+}
+
+static void require_vram(int x,int y,int w,int h)
+{
+    int cols=((x+w-1)>>5)-(x>>5)+1;
+    u64 bits=(((u64)1<<cols)-1)<<((x>>5)&31);
+    u32 mask=(u32)bits|(u32)(bits>>32);
+    for(int row=y>>5;row<=(y+h-1)>>5;row++)needed_vram[row&15]|=mask;
 }
 
 static int build_batch(int x,int y,int w,int h)
 {
     int n=0;
     valid[0]=0;
+    unsigned char seen_page[512]={0};
+    u32 page_last[512];
     for (unsigned i=0;i<count;i++) {
         const struct triangle *t=&triangles[i];
         int depth=(t->tp>>7)&3;
@@ -257,9 +278,20 @@ static int build_batch(int x,int y,int w,int h)
         valid[i+1]=0;
         if(owner_pass)owner_batch[i+1].texture_state[3]=-1;
         if (right<x || left>=x+w || bottom<y || top>=y+h) continue;
-        if (changed(px,py,depth==0?64:depth==1?128:256,256,t->before)) continue;
+        unsigned page=t->tp&511u;
+        int page_w=depth==0?64:depth==1?128:256;
+        if(!seen_page[page]){
+            page_last[page]=last_write(px,py,page_w,256);
+            seen_page[page]=1;
+        }
+        if(page_last[page]>t->before)continue;
         if (depth<2 && changed(cx,cy,depth==0?16:256,1,t->before)) continue;
         valid[i+1]=1;
+        if(seen_page[page]==1){
+            require_vram(px,py,page_w,256);
+            seen_page[page]=2;
+        }
+        if(depth<2)require_vram(cx,cy,depth==0?16:256,1);
         if(owner_pass){build_material(t,i+1,px,py,cx,cy,depth);n+=3;continue;}
         for (int j=0;j<3;j++) {
             const struct rr_vertex *v=&t->v[j];
@@ -324,9 +356,12 @@ static size_t sync_dirty_vram(const u16 *vram)
     mark_slot_dirty();
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,memory[slot]);
     u32 row[16];
-    memcpy(row,pending_vram[slot],sizeof row);
-    memset(pending_vram[slot],0,sizeof row);
+    for(int y=0;y<16;y++){
+        row[y]=pending_vram[slot][y]&needed_vram[y];
+        pending_vram[slot][y]&=~row[y];
+    }
     if(!synced[slot]){
+        memset(pending_vram[slot],0,sizeof row);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,vram);
         synced[slot]=1;
         return 1024*512*sizeof *vram;
@@ -335,6 +370,7 @@ static size_t sync_dirty_vram(const u16 *vram)
     for(int y=0;y<16;y++)
         if(!y||row[y]!=row[y-1])calls+=__builtin_popcount(row[y]&~(row[y]<<1));
     if(calls>20){
+        memset(pending_vram[slot],0,sizeof row);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,vram);
         return 1024*512*sizeof *vram;
     }
@@ -357,6 +393,20 @@ static size_t sync_dirty_vram(const u16 *vram)
     glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
     return bytes;
 }
+static void clear_changed_owners(void)
+{
+    unsigned tiles=0;
+    for(unsigned i=0;i<TILES;i++)tiles+=rr_gpu_tiles[i]!=0;
+    if(tiles>256){memset(rr_gpu_owners,0,sizeof rr_gpu_owners);return;}
+    for(int ty=0;ty<16;ty++)for(int left=0;left<32;){
+        if(!rr_gpu_tiles[ty*32+left]){left++;continue;}
+        int right=left+1;
+        while(right<32&&rr_gpu_tiles[ty*32+right])right++;
+        for(int y=ty*32;y<(ty+1)*32;y++)
+            memset(rr_gpu_owners+(y<<10)+(left<<5),0,(size_t)(right-left)*32*sizeof *rr_gpu_owners);
+        left=right;
+    }
+}
 void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,int mods)
 {
     int dw,dh, n=0;
@@ -364,6 +414,8 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
     double freq=(double)SDL_GetPerformanceFrequency();
     unsigned phase=LH(0x801D9060u)&0xffffu, state=LH(0x801D34F8u)&0xffffu;
     SDL_GL_GetDrawableSize(window,&dw,&dh);
+    memset(needed_vram,0,sizeof needed_vram);
+    require_vram(x,y,w,h);
     if (state==1 && phase==3 && !mods && w==320 && h==240 && x+w<=1024 && y+h<=512)
         n=build_batch(x,y,w,h);
     glViewport(0,0,dw,dh);
@@ -457,7 +509,7 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
             frames=offered=eligible=0;covered=bytes=0;cpu=gpu=swap=0;
         }
     }
-    memset(rr_gpu_owners,0,sizeof rr_gpu_owners);
+    clear_changed_owners();
     memset(rr_gpu_tiles,0,sizeof rr_gpu_tiles);
     rr_gpu_epoch=1;
     rr_gpu_owner=0;

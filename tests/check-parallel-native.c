@@ -1,6 +1,7 @@
 /* Compare four concurrent bands with an independent scalar reference. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../experiments/live-gpu.h"
 enum {N=820, LEN=1024*512};
@@ -9,7 +10,9 @@ u32 rr_gpu_tiles[32*16],rr_gpu_epoch=21;
 int rr_gpu_active;
 unsigned long long g_pixels;
 unsigned long tex_empty,tex_full;
+extern unsigned long rr_parallel_occluded;
 static u16 expected[LEN], expected_owner[LEN];
+static u32 expected_tiles[32*16];
 static unsigned long exp_empty,exp_full;
 static struct rr_native_triangle t[N];
 static u32 seed=88127461;
@@ -43,6 +46,7 @@ static void scalar(struct rr_native_triangle *p)
               (min(31,((color>>5)&31)*g>>7)<<5)|(min(31,((color>>10)&31)*bl>>7)<<10);
         expected[(y<<10)|x]=color;
         expected_owner[(y<<10)|x]=p->owner;
+        expected_tiles[(y>>5)*32+(x>>5)]=rr_gpu_epoch;
         exp_full++;
     }
 }
@@ -80,7 +84,9 @@ int main(void)
     assert(g_pixels==exp_full&&tex_full==exp_full&&tex_empty==exp_empty);
     assert(memcmp(VRAM,expected,sizeof expected)==0);
     assert(memcmp(rr_gpu_owners,expected_owner,sizeof expected_owner)==0);
-    printf("4-core native raster: %d exact overlapping polygons, %llu writes, %lu transparent\n",
-           N,g_pixels,tex_empty);
+    assert(memcmp(rr_gpu_tiles,expected_tiles,sizeof expected_tiles)==0);
+    if(getenv("RR_NATIVE_REVERSE"))assert(rr_parallel_occluded>0);
+    printf("4-core native raster: %d exact overlapping polygons, %llu writes, %lu transparent, %lu occluded\n",
+           N,g_pixels,tex_empty,rr_parallel_occluded);
     return 0;
 }

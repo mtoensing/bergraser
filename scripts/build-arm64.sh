@@ -19,8 +19,17 @@ mkdir -p "$ROOT/work"
 SRC="$ROOT/work/rr-decomp"
 [ -d "$SRC/.git" ] || git clone "$RR_URL" "$SRC"
 git -C "$SRC" checkout --detach "$RR_REV"
+PATCH_PROFILE="$(printenv RR_PATCH_PROFILE || printf native)"
+case "$PATCH_PROFILE" in native|playable) ;; *) echo "Unsupported patch profile" >&2; exit 2 ;; esac
 for patch in "$ROOT"/patches/*.patch; do
   [ -f "$patch" ] || continue
+  if [ "$PATCH_PROFILE" = playable ] && [ "$(basename "$patch")" = 0008-step-affine-channels.patch ]; then
+    if git -C "$SRC" apply --reverse --check "$patch" 2>/dev/null; then
+      echo "Playable profile needs a clean upstream checkout without patch 0008." >&2
+      exit 2
+    fi
+    continue
+  fi
   if git -C "$SRC" apply --reverse --check "$patch" 2>/dev/null; then
     continue
   fi

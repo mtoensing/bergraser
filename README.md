@@ -26,7 +26,7 @@ Upstream setup installs pinned Python disassembly dependencies; use a dedicated 
 
 Copy your media privately to /userdata/roms/ports/bergraser/data/.
 Launch Bergraser from KNULLI Ports. No game media is shipped.
-Race performance and HZ=30 correctness still require a real device test.
+For the measured 640×480 near-60 race variant, see [the validated build and hardware results](docs/validated-640x480.md).
 
 ## Local ARM64 container and private CHD preparation
 
