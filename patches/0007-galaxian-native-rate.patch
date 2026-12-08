@@ -1,0 +1,52 @@
+--- a/tools/m0/video.c
++++ b/tools/m0/video.c
+@@ -78,12 +78,20 @@
+ double mod_hz = 60.0;
+ #define hz mod_hz
++#include "video_pace.h"
+ static Uint64 next_frame, freq;
++static int faster_galaxian, boot_complete;
+ 
+ static void pace(void)
+ {
+     Uint64 now;
+-    if (hz <= 0.0) return;
++    double target = hz;
++    if (faster_galaxian && !boot_complete) {
++        unsigned state = LH(0x801D34F8u);
++        unsigned loading = LW(0x8012CFB0u);
++        target = galaxian_frame_hz(&boot_complete, state, loading, target);
++    }
++    if (target <= 0.0) return;
+     if (!freq) { freq = SDL_GetPerformanceFrequency(); next_frame = SDL_GetPerformanceCounter(); }
+-    next_frame += (Uint64)((double)freq / hz);
++    next_frame += (Uint64)((double)freq / target);
+     now = SDL_GetPerformanceCounter();
+     if (now > next_frame) { next_frame = now; return; }
+@@ -141,4 +149,7 @@
+         const char *h = getenv("HZ");
+         if (h) hz = atof(h);
++        /* An explicit opt-in leaves standalone/manual caps unchanged. */
++        const char *g = getenv("RR_LOADING_60");
++        faster_galaxian = g && strcmp(g, "1") == 0;
+         if (hz > 0.0) printf("window: %g frames per second at most\n", hz);
+         else printf("window: free running\n");
+--- /dev/null
++++ b/tools/m0/video_pace.h
+@@ -0,0 +1,16 @@
++#ifndef M0_VIDEO_PACE_H
++#define M0_VIDEO_PACE_H
++
++/* Galaxian's own timer divides its update counter by 60, while original
++ * Ridge Racer races run at 30. Before main's first nonzero state the
++ * loading flag identifies the mini-game. Latch completion permanently:
++ * race setup later reuses game state zero. */
++static inline double galaxian_frame_hz(int *boot_complete, unsigned state,
++                                       unsigned loading, double requested)
++{
++    if (state != 0) *boot_complete = 1;
++    return !*boot_complete && loading == 1 && requested == 30.0
++           ? 60.0 : requested;
++}
++
++#endif

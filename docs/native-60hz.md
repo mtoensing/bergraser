@@ -49,6 +49,32 @@ The updated uncapped diagnostic at the same native resolution reached 32.67
 to 48.28 FPS in state-1 windows, not 60 FPS; menus reached higher values but
 are not racing. HZ=0 is diagnostic only and changes wall-clock pace.
 
+## Galaxian loading pace, independently of race simulation
+
+The minigame's own timer uses frame/60. The stock PortMaster HZ=30 cap
+therefore halves its rate even after the underlying CPU improvements. A
+separate upstream-ready change opts in via RR_LOADING_60=1. It selects 60
+only while the original loading flag is active before the first nonzero
+main state, and latches completion so state zero reused later for race
+setup does not turn it back on. With the opt-in unset, behavior is unchanged.
+
+Identical on-device loading game frame 60–420, through the actual launcher:
+
+| Build / pace | 360 updates and swaps | Game's clock / wall clock | First title from video init |
+| --- | ---: | ---: | ---: |
+| Previously installed, cap 30 | 13.133 s / 27.41 Hz | 6.000 / 13.133 s | 17.870 s |
+| Optimized, cap 30 | 12.000 s / 30.00 Hz | 6.000 / 12.000 s | 16.304 s |
+| Optimized, Galaxian 60 opt-in, race cap 30 | 6.009 s / 59.91 Hz | 6.000 / 6.009 s | 8.542 s |
+
+All three reached the title at swap 481 with identical minigame
+counter (466), virtual VBlank diagnostic (97,561), and 1,283 game data
+sectors served without misses. Host CD fetches totaled only 9–20 ms.
+The main regression was the global cap plus runtime CPU overhead, not
+NAS/SD I/O or a 3D GPU bottleneck. A race parity rerun for the opt-in
+was stopped before completion to release the device; the separate pacing
+policy unit test confirms the latch and no override of non-30 caps.
+The previous optimized 30 Hz race A/B remains verified.
+
 ## Real 640×480 GPU proof, not integrated in the game yet
 
 Build tests/gles-render-target.c with an ARM64 SDL2 and GLES2 toolchain:
