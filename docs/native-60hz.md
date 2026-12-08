@@ -153,7 +153,27 @@ frame). Batches below the current 24-triangle threshold stayed scalar.
 An asset-free four-thread test matched full VRAM, owner metadata and
 counters against an independent scalar reference on 820 overlapping draws.
 The high-res path incurred 7.3–10.4 ms swap time plus ~5.5 ms uploads and
-submission. Dirty uploads and cropped owner maps are a next optimization.
+submission.
+
+Measured dirty upload (single-slot texture, cropped owner map) reduced
+transfers from roughly 2 MiB to ~310 KiB/frame and reached 43.337 unpaced
+FPS. Its p50/p99/max intervals were 19.20/35.84/40.76 ms (404/450 over
+16.667 ms). With a 60 presentation cap, it reached 43.483 FPS and p99
+36.84 ms in the same interval. Both runs ended at native VRAM digest
+83bacd275ce4705b with identical updates/clock and 113,191,465 pixel writes.
+The hardware accepted and reported swap interval zero. Three separate
+fence samples took 45.47/20.29/24.46 ms with only 0.08–0.15 ms after the
+fence for swap; this points to queued GPU work and/or transfer synchronization,
+not a forced vblank cap. The forced fence outlier is not clean frame pacing.
+
+The triple texture/owner/VBO ring and optional RR_GPU_OWNER=1 single-pass
+shader are a later, experimental build, not the measured 43.3 FPS build.
+The one-pass shader shades the final per-pixel owner instead of re-drawing
+occluded polygons, falling back to native VRAM for unsupported pixels.
+Asset-free tests verify independently accumulated dirty bits for each
+texture slot, affine channel planes, and owner invalidation. The newest
+shader still needs a fresh real-device check; do not activate it in a
+normal launcher.
 
 Private reproducibility (no checked-in media): run the existing
 scripts/build-arm64.sh with validated SLPS-00001 inputs, then run

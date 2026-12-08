@@ -29,6 +29,27 @@ int main(void)
     rr_gpu_active=0;
     rr_gpu_wr(999,222);
     assert(rr_gpu_owners[222*1024+999]==0);
-    puts("live GPU ownership, late overwrite and wrapped source invalidation passed");
+    memset(rr_gpu_tiles,0,sizeof rr_gpu_tiles);
+    rr_gpu_tiles[2*32+4]=7;
+    mark_slot_dirty();
+    for(unsigned i=0;i<SLOTS;i++)assert(pending_vram[i][2]==(1u<<4));
+    pending_vram[0][2]=0; /* slot 0 uploaded after the first frame */
+    memset(rr_gpu_tiles,0,sizeof rr_gpu_tiles);
+    rr_gpu_tiles[2*32+9]=9;
+    mark_slot_dirty();
+    assert(pending_vram[0][2]==(1u<<9));
+    assert(pending_vram[1][2]==((1u<<4)|(1u<<9)));
+    assert(pending_vram[2][2]==pending_vram[1][2]);
+    struct triangle t={
+      {{4,8,2,4,0,128,255},{20,8,18,4,16,128,239},{4,32,2,28,0,128,255}},
+      0,0,0,0,0,0,0
+    };
+    build_material(&t,1,960,256,0,480,0);
+    const struct owner_material *mat=&owner_batch[1];
+    assert(mat->channels[0][0]*12+mat->channels[0][1]*16+mat->channels[0][2]==10.0f);
+    assert(mat->channels[1][0]*12+mat->channels[1][1]*16+mat->channels[1][2]==12.0f);
+    assert(mat->channels[3][0]==0.0f && mat->channels[3][1]==0.0f && mat->channels[3][2]==128.0f);
+    assert((mat->texture_state[3]>>2)==480);
+    puts("live GPU owner, wrapped source, per-slot dirty history and affine planes passed");
     return 0;
 }

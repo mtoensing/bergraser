@@ -2,14 +2,14 @@
  * software VRAM at 640x480. Not a complete GPU replacement. */
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include "live-gpu.h"
 
-enum { MAX_TRI = 2048, TILES = 512 };
+enum { MAX_TRI = 2048, TILES = 512, SLOTS = 3 };
 struct triangle {
     struct rr_vertex v[3];
     u32 before, tp, clut;
@@ -23,8 +23,20 @@ static struct triangle triangles[MAX_TRI];
 static struct batch_vertex batch[3 * MAX_TRI];
 static unsigned count;
 static SDL_GLContext context;
-static GLuint game, overlay, memory, ownership, vertices, menu_texture;
-static int trace, capture_at, finished_n, captured;
+static GLuint game, overlay, owner_program, memory[SLOTS], ownership[SLOTS], vertices[SLOTS], menu_texture;
+static GLuint owner_materials[SLOTS];
+static int owner_pass;
+struct owner_material {
+    float edge[3][4], channels[5][4];
+    int texture_state[8];
+};
+_Static_assert(sizeof(struct owner_material)==160,
+               "layout must match std430 arrays of vec4 and ivec4");
+static struct owner_material owner_batch[MAX_TRI+1];
+static unsigned slot;
+static u32 pending_vram[SLOTS][16];
+static unsigned synced[SLOTS];
+static int trace, capture_at, finished_n, captured, swap_diag;
 static u8 native_capture[640*480*4], composed_capture[640*480*4];
 static u32 menu[640 * 480];
 static unsigned valid[MAX_TRI + 1];
@@ -57,7 +69,7 @@ static const char *tri_fs =
     "in vec2 uv;in vec3 tint;flat in ivec4 p,m,k;out vec4 out_color;"
     "uint word(ivec2 pos){return texelFetch(memory_map,pos&ivec2(1023,511),0).r;}"
     "void main(){vec2 point=vec2(gl_FragCoord.x,float(display.y)-gl_FragCoord.y);"
-    "ivec2 cell=(origin+ivec2(point*vec2(shape)/vec2(display)))&ivec2(1023,511);"
+    "ivec2 cell=ivec2(point*vec2(shape)/vec2(display));"
     "if(texelFetch(owner_map,cell,0).r!=uint(m.x))discard;"
     "ivec2 t=((ivec2(floor(uv))&~k.xy)|k.zw)&255;"
     "uint v;if(m.y==0){uint w=word(p.xy+ivec2(t.x>>2,t.y));"
@@ -67,6 +79,43 @@ static const char *tri_fs =
     "else{v=word(p.xy+t);}if(v==0u)discard;"
     "uvec3 z=uvec3(v,v>>5,v>>10)&31u;"
     "z=min((z*uvec3(floor(tint)))>>7,uvec3(31u));"
+    "out_color=vec4(vec3((z<<3)|(z>>2))/255.,1.);}";
+
+static const char *owner_vs =
+    "#version 310 es\nprecision highp float;"
+    "void main(){float x=float((gl_VertexID&1)<<2), y=float((gl_VertexID&2)<<1);"
+    "gl_Position=vec4(x-1.,y-1.,0.,1.);}";
+static const char *owner_fs =
+    "#version 310 es\nprecision highp float;precision highp int;"
+    "struct Material {vec4 edge[3];vec4 channels[5];ivec4 page;ivec4 state;};"
+    "layout(std430,binding=0) readonly buffer OwnerMaterials {Material data[];};"
+    "uniform highp usampler2D memory_map,owner_map;uniform ivec2 origin,shape,display;"
+    "uniform uint num_owners;out vec4 out_color;"
+    "uint word(ivec2 pos){return texelFetch(memory_map,pos&ivec2(1023,511),0).r;}"
+    "vec4 decode(uint v){uvec3 z=uvec3(v,v>>5,v>>10)&31u;"
+    "return vec4(vec3((z<<3)|(z>>2))/255.,1.);}"
+    "void main(){vec2 point=vec2(gl_FragCoord.x,float(display.y)-gl_FragCoord.y);"
+    "vec2 native=point*vec2(shape)/vec2(display);ivec2 cell=ivec2(native);"
+    "uint fallback=word(origin+cell); uint id=texelFetch(owner_map,cell,0).r;"
+    "if(id==0u||id>=num_owners){out_color=decode(fallback);return;}"
+    "ivec4 page=data[id].page;"
+    "ivec4 state=data[id].state;"
+    "if(page.w<0){out_color=decode(fallback);return;}"
+    "int depth=page.w&3,pal_y=page.w>>2;"
+    "vec3 q=vec3(native+vec2(origin)-vec2(.5),1.);"
+    "if(min(min(dot(data[id].edge[0].xyz,q),dot(data[id].edge[1].xyz,q)),dot(data[id].edge[2].xyz,q))<0.)"
+    "{out_color=decode(fallback);return;}"
+    "ivec2 t=((ivec2(floor(vec2(dot(data[id].channels[0].xyz,q),dot(data[id].channels[1].xyz,q))))&~state.xy)|state.zw)&255;"
+    "uint v;if(depth==0){uint w=word(page.xy+ivec2(t.x>>2,t.y));"
+    "v=word(ivec2(page.z+int((w>>((t.x&3)*4))&15u),pal_y));}"
+    "else if(depth==1){uint w=word(page.xy+ivec2(t.x>>1,t.y));"
+    "v=word(ivec2(page.z+int((w>>((t.x&1)*8))&255u),pal_y));}"
+    "else{v=word(page.xy+t);}"
+    "if(v==0u){out_color=decode(fallback);return;}"
+    "uvec3 z=uvec3(v,v>>5,v>>10)&31u;"
+    "uvec3 tint=uvec3(clamp(floor(vec3(dot(data[id].channels[2].xyz,q),dot(data[id].channels[3].xyz,q),"
+    "dot(data[id].channels[4].xyz,q))),vec3(0.),vec3(255.)));"
+    "z=min((z*tint)>>7,uvec3(31u));"
     "out_color=vec4(vec3((z<<3)|(z>>2))/255.,1.);}";
 
 static GLuint shader(GLenum kind, const char *src)
@@ -118,16 +167,28 @@ int rr_gpu_init(SDL_Window *window)
 {
     context=SDL_GL_CreateContext(window);
     if (!context) { fprintf(stderr,"live GPU context: %s\n",SDL_GetError()); return 0; }
-    SDL_GL_SetSwapInterval(0);
+    int tried=SDL_GL_SetSwapInterval(0);
+    printf("live GPU swap interval: requested=0 result=%d reported=%d%s%s\n",
+           tried,SDL_GL_GetSwapInterval(),tried<0?" error=":"",tried<0?SDL_GetError():"");
+    SDL_ClearError();
     game=program(base_vs,base_fs); overlay=program(tri_vs,tri_fs);
+    const char *owner=getenv("RR_GPU_OWNER");
+    if(owner&&strcmp(owner,"1")==0){
+        owner_program=program(owner_vs,owner_fs);
+        if(owner_program){owner_pass=1;glGenBuffers(SLOTS,owner_materials);}
+        else fprintf(stderr,"live GPU owner pass unavailable; using triangle overlay\n");
+    }
     if (!game || !overlay) { rr_gpu_close(); return 0; }
-    memory=texture(0,GL_R16UI,1024,512);
-    ownership=texture(1,GL_R16UI,1024,512);
+    for(unsigned i=0;i<SLOTS;i++){
+        memory[i]=texture(0,GL_R16UI,1024,512);
+        ownership[i]=texture(1,GL_R16UI,320,240);
+    }
     menu_texture=texture(2,GL_RGBA8,640,480);
     glDisable(GL_DITHER);
-    glGenBuffers(1,&vertices);
+    glGenBuffers(SLOTS,vertices);
     if (glGetError()!=GL_NO_ERROR) { rr_gpu_close(); return 0; }
     trace=getenv("RR_GPU_TRACE")!=NULL;
+    swap_diag=getenv("RR_GPU_SWAP_DIAG")!=NULL;
     const char *pic=getenv("RR_GPU_CAPTURE");
     capture_at=pic ? atoi(pic) : 0;
     printf("live GPU compositor active: %s (%s)\n",glGetString(GL_RENDERER),glGetString(GL_VERSION));
@@ -152,6 +213,31 @@ static int changed(int x,int y,int w,int h,u32 cutoff)
             if (rr_gpu_tiles[(j&15)*32+(i&31)]>cutoff) return 1;
     return 0;
 }
+static void build_material(const struct triangle *t,unsigned id,int px,int py,int cx,int cy,int depth)
+{
+    struct owner_material *m=&owner_batch[id];
+    double edge[3][3];
+    for(int j=0;j<3;j++){
+        const struct rr_vertex *a=&t->v[j],*b=&t->v[(j+1)%3];
+        edge[j][0]=a->y-b->y;
+        edge[j][1]=b->x-a->x;
+        edge[j][2]=(double)b->y*a->x-(double)b->x*a->y;
+        for(int k=0;k<3;k++)m->edge[j][k]=(float)edge[j][k];
+        m->edge[j][3]=0.f;
+    }
+    const struct rr_vertex *a=&t->v[0],*b=&t->v[1],*c=&t->v[2];
+    double area=edge[0][0]*c->x+edge[0][1]*c->y+edge[0][2];
+    const int v[5][3]={{a->u,b->u,c->u},{a->v,b->v,c->v},
+                      {a->r,b->r,c->r},{a->g,b->g,c->g},{a->b,b->b,c->b}};
+    for(int j=0;j<5;j++){
+        for(int k=0;k<3;k++)
+            m->channels[j][k]=(float)((v[j][0]*edge[1][k]+v[j][1]*edge[2][k]+v[j][2]*edge[0][k])/area);
+        m->channels[j][3]=0.f;
+    }
+    int state[8]={px,py,cx,(cy<<2)|depth,t->mask_x,t->mask_y,t->bits_x,t->bits_y};
+    memcpy(m->texture_state,state,sizeof state);
+}
+
 static int build_batch(int x,int y,int w,int h)
 {
     int n=0;
@@ -169,10 +255,12 @@ static int build_batch(int x,int y,int w,int h)
             if(t->v[j].y>bottom)bottom=t->v[j].y;
         }
         valid[i+1]=0;
+        if(owner_pass)owner_batch[i+1].texture_state[3]=-1;
         if (right<x || left>=x+w || bottom<y || top>=y+h) continue;
         if (changed(px,py,depth==0?64:depth==1?128:256,256,t->before)) continue;
         if (depth<2 && changed(cx,cy,depth==0?16:256,1,t->before)) continue;
         valid[i+1]=1;
+        if(owner_pass){build_material(t,i+1,px,py,cx,cy,depth);n+=3;continue;}
         for (int j=0;j<3;j++) {
             const struct rr_vertex *v=&t->v[j];
             batch[n++]=(struct batch_vertex){
@@ -222,6 +310,53 @@ static void check_capture(int x,int y,int w,int h,int dw,int dh)
     printf("live GPU capture %d: changed=%u changed_without_eligible_owner=%u\n",
            finished_n,total,outside);
 }
+static void mark_slot_dirty(void)
+{
+    for(int y=0;y<16;y++){
+        u32 dirty=0;
+        for(int x=0;x<32;x++)if(rr_gpu_tiles[y*32+x])dirty|=1u<<x;
+        for(unsigned i=0;i<SLOTS;i++)pending_vram[i][y]|=dirty;
+    }
+}
+static size_t sync_dirty_vram(const u16 *vram)
+{
+    size_t bytes=0;
+    mark_slot_dirty();
+    glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,memory[slot]);
+    u32 row[16];
+    memcpy(row,pending_vram[slot],sizeof row);
+    memset(pending_vram[slot],0,sizeof row);
+    if(!synced[slot]){
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,vram);
+        synced[slot]=1;
+        return 1024*512*sizeof *vram;
+    }
+    int calls=0;
+    for(int y=0;y<16;y++)
+        if(!y||row[y]!=row[y-1])calls+=__builtin_popcount(row[y]&~(row[y]<<1));
+    if(calls>20){
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,vram);
+        return 1024*512*sizeof *vram;
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,1024);
+    for(int y=0;y<16;){
+        int next=y+1;
+        while(next<16&&row[next]==row[y])next++;
+        for(int x=0;x<32;){
+            if(!(row[y]&(1u<<x))){x++;continue;}
+            int stop=x+1;
+            while(stop<32&&(row[y]&(1u<<stop)))stop++;
+            int px=x<<5,py=y<<5,w=(stop-x)<<5,h=(next-y)<<5;
+            glTexSubImage2D(GL_TEXTURE_2D,0,px,py,w,h,GL_RED_INTEGER,GL_UNSIGNED_SHORT,
+                            vram+(py<<10)+px);
+            bytes+=(size_t)w*h*sizeof *vram;
+            x=stop;
+        }
+        y=next;
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+    return bytes;
+}
 void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,int mods)
 {
     int dw,dh, n=0;
@@ -229,10 +364,10 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
     double freq=(double)SDL_GetPerformanceFrequency();
     unsigned phase=LH(0x801D9060u)&0xffffu, state=LH(0x801D34F8u)&0xffffu;
     SDL_GL_GetDrawableSize(window,&dw,&dh);
-    if (state==1 && phase==3 && !mods && w==320 && h==240) n=build_batch(x,y,w,h);
+    if (state==1 && phase==3 && !mods && w==320 && h==240 && x+w<=1024 && y+h<=512)
+        n=build_batch(x,y,w,h);
     glViewport(0,0,dw,dh);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,memory);
-    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,vram);
+    size_t upload=sync_dirty_vram(vram);
     common(game,x,y,w,h,dw,dh);
     glUniform1i(glGetUniformLocation(game,"draw_menu"),mods);
     glUniform1i(glGetUniformLocation(game,"menu_image"),2);
@@ -247,20 +382,37 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,menu_texture);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,menu);
     }
-    glDrawArrays(GL_TRIANGLES,0,3);
+    int ordinary=!owner_pass||!n;
+    if(ordinary)glDrawArrays(GL_TRIANGLES,0,3);
     int snapshot = 0;
     if (capture_at>0 && state==1 && phase==3 && dw==640 && dh==480) {
         finished_n++;
         snapshot = n && captured<2 && finished_n==capture_at+210*captured;
-        if(snapshot)glReadPixels(0,0,dw,dh,GL_RGBA,GL_UNSIGNED_BYTE,native_capture);
+        if(snapshot){
+            if(!ordinary)glDrawArrays(GL_TRIANGLES,0,3);
+            glReadPixels(0,0,dw,dh,GL_RGBA,GL_UNSIGNED_BYTE,native_capture);
+        }
     }
     staged=SDL_GetPerformanceCounter();
     if(n){
-        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,ownership);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED_INTEGER,GL_UNSIGNED_SHORT,rr_gpu_owners);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,ownership[slot]);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,1024);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,320,240,GL_RED_INTEGER,GL_UNSIGNED_SHORT,
+                        rr_gpu_owners+(y<<10)+x);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+        upload+=320*240*sizeof *rr_gpu_owners;
+        if(owner_pass){
+            common(owner_program,x,y,w,h,dw,dh);
+            glUniform1i(glGetUniformLocation(owner_program,"owner_map"),1);
+            glUniform1ui(glGetUniformLocation(owner_program,"num_owners"),count+1);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER,owner_materials[slot]);
+            glBufferData(GL_SHADER_STORAGE_BUFFER,(count+1)*sizeof *owner_batch,owner_batch,GL_STREAM_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,owner_materials[slot]);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }else{
         common(overlay,x,y,w,h,dw,dh);
         glUniform1i(glGetUniformLocation(overlay,"owner_map"),1);
-        glBindBuffer(GL_ARRAY_BUFFER,vertices);
+        glBindBuffer(GL_ARRAY_BUFFER,vertices[slot]);
         glBufferData(GL_ARRAY_BUFFER,n*sizeof *batch,batch,GL_STREAM_DRAW);
         for(int i=0;i<5;i++)glEnableVertexAttribArray(i);
         glVertexAttribPointer(0,4,GL_FLOAT,GL_FALSE,sizeof *batch,(void*)offsetof(struct batch_vertex,xyuv));
@@ -270,6 +422,7 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
         glVertexAttribIPointer(4,4,GL_INT,sizeof *batch,(void*)offsetof(struct batch_vertex,mask));
         glDrawArrays(GL_TRIANGLES,0,n);
         for(int i=0;i<5;i++)glDisableVertexAttribArray(i);
+        }
     }
     if(snapshot){
         glReadPixels(0,0,dw,dh,GL_RGBA,GL_UNSIGNED_BYTE,composed_capture);
@@ -279,22 +432,29 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
         captured++;
     }
     submitted=SDL_GetPerformanceCounter();
+    static unsigned diagnostic_frame;
+    int sample_swap=swap_diag&&state==1&&phase==3&&++diagnostic_frame%120==0;
+    Uint64 fenced=submitted;
+    if(sample_swap){glFinish();fenced=SDL_GetPerformanceCounter();}
     SDL_GL_SwapWindow(window);
     done=SDL_GetPerformanceCounter();
+    if(sample_swap)
+        printf("live GPU swap sample: frame=%u fence_ms=%.3f post_fence_swap_ms=%.3f\n",
+               diagnostic_frame,(fenced-submitted)*1000.0/freq,(done-fenced)*1000.0/freq);
     if(trace && state==1 && phase==3){
         static unsigned frames, offered, eligible;
-        static uint64_t covered;
+        static uint64_t covered,bytes;
         static double cpu, gpu, swap;
-        frames++; offered+=count; eligible+=n/3;
+        frames++; offered+=count; eligible+=n/3;bytes+=upload;
         if(n)covered+=count_coverage(x,y,w,h);
         cpu+=(staged-begin)*1000.0/freq;
         gpu+=(submitted-staged)*1000.0/freq;
         swap+=(done-submitted)*1000.0/freq;
         if(frames==120){
-            printf("live GPU: %u frames offered=%u eligible=%u owner_pixels=%llu (%.2f%%) base_ms=%.2f overlay_ms=%.2f swap_ms=%.2f error=0x%x\n",
+            printf("live GPU: %u frames offered=%u eligible=%u owner_pixels=%llu (%.2f%%) base_ms=%.2f overlay_ms=%.2f swap_ms=%.2f upload_KiB=%.2f error=0x%x\n",
                    frames,offered,eligible,(unsigned long long)covered,
-                   100.0*covered/(frames*320.0*240.0),cpu/frames,gpu/frames,swap/frames,glGetError());
-            frames=offered=eligible=0;covered=0;cpu=gpu=swap=0;
+                   100.0*covered/(frames*320.0*240.0),cpu/frames,gpu/frames,swap/frames,bytes/(1024.0*frames),glGetError());
+            frames=offered=eligible=0;covered=bytes=0;cpu=gpu=swap=0;
         }
     }
     memset(rr_gpu_owners,0,sizeof rr_gpu_owners);
@@ -302,10 +462,14 @@ void rr_gpu_present(SDL_Window *window,const u16 *vram,int x,int y,int w,int h,i
     rr_gpu_epoch=1;
     rr_gpu_owner=0;
     count=0;
+    slot=(slot+1)%SLOTS;
 }
 void rr_gpu_close(void)
 {
     if(context){rr_native_close();SDL_GL_DeleteContext(context);}
     context=NULL;
     rr_gpu_active=0;
+    slot=0;
+    memset(synced,0,sizeof synced);
+    memset(pending_vram,0,sizeof pending_vram);
 }
