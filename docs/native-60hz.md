@@ -189,6 +189,19 @@ finish/results logic before exposing the mode as playable. Keep 30 Hz as a
 regression baseline and do not label repeated or blended display frames as
 60 Hz simulation.
 
+A separate, opt-in phase-3 test now installs reference-clock and movement
+hooks at checked sites in the generated translation (rather than changing
+the matching C that M0 does not execute). The native race clock decrements
+once per pair of accepted updates; X/Z and vertical displacement and
+gravity deltas use signed half-step accumulators per vehicle and axis.
+The flags are absent from the normal launcher. On the local private ARM64
+run, both control and experiment reached the same starting game-frame/clock
+and ended after 450 actual game updates and swaps; control decremented 450
+race-clock ticks, experiment 225, with no missing sectors or dispatches.
+That verifies the first live split clock and movement hooks, not equivalent
+racing physics. Acceleration, damping, steering/AI/camera, lap time and
+scripted event cadence still need treatment before any enablement.
+
 Acceptance: identical initial state and elapsed input, a phase-3 race clock
 advancing 1 second per real second, ≈60 real unique world frames/s at 640×480,
 two native simulation substeps per reference tick, consistent distance and
