@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-HOST="${RG40XX_USER:-root}@${RG40XX_HOST:-192.168.178.76}"
+HOST="${RG40XX_USER:-root}@${RG40XX_HOST:?Set RG40XX_HOST to the test device IP}"
 ssh -o ConnectTimeout=5 "$HOST" bash -s <<'REMOTE'
 set -eu
 cd /userdata/roms/ports/bergraser

@@ -13,8 +13,7 @@ Measure actual gameplay immediately. Full-game polish and 60 FPS come later.
 ## Fixed test device — same as Sternenfuchs
 - Anbernic RG40XX H; H700; 4x Cortex-A53 up to ~1.5 GHz; Mali-G31
 - aarch64; 1 GB RAM; 640x480; KNULLI
-- SSH: `root@192.168.178.76:22`; the device will be reachable for testing
-- KNULLI default root password: `linux`
+- SSH: `root@RG40XX_HOST:22`; the device will be reachable for testing
 - If it fails: System Settings -> Security -> Root password
 - SSH enabled at: System Settings -> Services -> SSH
 - Persistent storage: `/userdata`

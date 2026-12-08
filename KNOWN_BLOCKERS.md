@@ -1,6 +1,6 @@
 # Verified state — 2026-10-03
 
-- SSH from this execution environment to 192.168.178.76:22 fails immediately:
+- SSH from this execution environment to the configured test device:22 fails immediately:
   `Network is unreachable`. Device state is unknown; this proves no LAN route
   from this environment, not that the device is offline. Needs a builder with
   access to the user's LAN or an explicitly provided reachable endpoint.
