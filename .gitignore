@@ -9,3 +9,4 @@ __pycache__/
 *.bin
 *.cue
 *.chd
+.DS_Store

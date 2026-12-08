@@ -2,10 +2,10 @@
 
 ## Goal and priorities
 Get the Ridge Racer PS1 port/native recompilation running on the real Anbernic
-RG40XX-H as quickly as practical. Read `AGENT_TASK.md` before implementation;
-and `KNOWN_BLOCKERS.md`; they contain the chosen upstream, private game-input
-requirements, deployment paths, earlier findings and detailed acceptance checks. Read relevant `agents_tasks/` or similar
-instructions if added later, and preserve existing work.
+RG40XX-H as quickly as practical. Read `AGENT_TASK.md` and `KNOWN_BLOCKERS.md` before implementation;
+they contain the chosen upstream, private game-input
+requirements, deployment paths, earlier findings and detailed acceptance checks.
+Read relevant `agents_tasks/` or similar instructions if added later, and preserve existing work.
 
 Deliver in this order:
 1. Boot/start through the KNULLI/PortMaster launcher.
@@ -65,13 +65,20 @@ performance, current blocker and one next action. Put detailed failures/fixes
 in `KNOWN_BLOCKERS.md`. Never turn assumptions into
 verified results.
 
-- 2026-10-03: Inspected `prototype/rg40xx` at `8138535`. Existing upstream pin,
-  launcher and build/deploy/probe/smoke/log-fetch scripts are the starting point;
-  extended `AGENTS.md` with MVP priorities and real-hardware acceptance rules.
-- Build: full ARM64 game NOT VERIFIED. Earlier asset-free host compile and shell
-  syntax checks are recorded in `KNOWN_BLOCKERS.md`; they are not a game build.
-- Deploy/device: NOT VERIFIED. Earlier remote-environment SSH failure does not
-  establish current local reachability; recheck from the local LAN.
-- Performance: NOT TESTED.
-- Next: run the existing device probe from the local environment, locate the
-  private supported inputs and resolve the first full ARM64 build blocker.
+- 2026-10-03: Full native ARM64 build and deployment PASS on the real RG40XX-H.
+  User's Japanese CHD validates as SLPS-00001; all 13 tracks prepared privately.
+- Device: launcher, loading screen, menu and scripted driving on the first track
+  verified. Native controller detected (17 buttons/4 axes/1 hat); physical button
+  feel and audible speaker output still need user confirmation. Launcher exits
+  cleanly; EmulationStation restored, no test game/helper left running.
+- Performance: FAIL — final normal build averages 15.03 FPS over 60.399 seconds
+  of racing (baseline 13.90). Lap timer advances 8.334 seconds in ~17 real seconds.
+  About one CPU core and 46 MB RSS; CPU rasterization remains the main hotspot.
+- Audio: music/SPU active; 80 ms buffer reduces underruns to 5 in the 120-second
+  final race test. Audible quality remains unverified, not a clean-audio PASS.
+- Changed: private CHD preparation, ARM64 container, launcher/controller fixes,
+  optional diagnostics/profile, tested register-counter cache. Details and commands
+  in README.md and KNOWN_BLOCKERS.md; no media/generated game code tracked.
+- Next: manually confirm controls/audio, then address measured CPU rasterizer and
+  polling costs. Do not claim original-speed success or begin a broad renderer
+  rewrite under this MVP task.

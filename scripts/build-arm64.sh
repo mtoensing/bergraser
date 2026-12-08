@@ -19,6 +19,14 @@ mkdir -p "$ROOT/work"
 SRC="$ROOT/work/rr-decomp"
 [ -d "$SRC/.git" ] || git clone "$RR_URL" "$SRC"
 git -C "$SRC" checkout --detach "$RR_REV"
+for patch in "$ROOT"/patches/*.patch; do
+  [ -f "$patch" ] || continue
+  if git -C "$SRC" apply --reverse --check "$patch" 2>/dev/null; then
+    continue
+  fi
+  git -C "$SRC" apply --check "$patch"
+  git -C "$SRC" apply "$patch"
+done
 "$PYTHON" - "$DATA/PSX.EXE" <<'CHECK'
 import hashlib,sys
 p=sys.argv[1]
@@ -39,13 +47,19 @@ p=Path(sys.argv[1]); old=sys.argv[2].replace('\\','\\\\')
 p.write_text(p.read_text().replace(old,'/userdata/roms/ports/bergraser/data'))
 REBASE
 read -r -a SDL_FLAGS <<< "$("$PKG_CONFIG" --cflags --libs sdl2)"
+read -r -a BUILD_FLAGS <<< "${RR_CFLAGS:--O3 -mcpu=cortex-a53}"
+PROFILE_FLAGS=()
+if [ "${RR_PROFILE:-0}" = 1 ]; then
+  PROFILE_FLAGS=("$ROOT/scripts/profile.c" -Wl,--wrap=gpu_gp0,--wrap=gte_command,--wrap=spu_mix)
+fi
 OUT="$ROOT/dist/bergraser"
 mkdir -p "$OUT"
 # CC can be a wrapper to supply --sysroot. Target pkg-config must never use host SDL.
-"$CC" -O2 -fcommon -DWITH_SDL -I "$SRC/tools/m0" \
+"$CC" "${BUILD_FLAGS[@]}" -fcommon -DWITH_SDL -I "$SRC/tools/m0" \
  "$SRC"/tools/m0/{main,hw,gpu,gte,video,audio,spu,mods}.c \
  "$SRC"/build/m0/{game,table,cdfiles,ram}.c \
- "${SDL_FLAGS[@]}" -o "$OUT/ridge.aarch64"
+ "${PROFILE_FLAGS[@]}" "${SDL_FLAGS[@]}" -o "$OUT/ridge.aarch64"
 cp "$SRC/LICENSE" "$OUT/LICENSE.upstream"
+cp "$ROOT/portmaster/gamecontrollerdb.txt" "$OUT/gamecontrollerdb.txt"
 cp "$ROOT/portmaster/Bergraser.sh" "$ROOT/dist/Bergraser.sh"
 echo "Built $OUT/ridge.aarch64; game media must stay private."
