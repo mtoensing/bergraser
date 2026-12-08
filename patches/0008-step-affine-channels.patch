@@ -1,0 +1,90 @@
+--- a/tools/m0/gpu.c
++++ b/tools/m0/gpu.c
+@@ -135,6 +135,21 @@
+     return reciprocal ? (int)((n * reciprocal) >> 48) : (int)(n / area);
+ }
+ 
++static inline int constrain_span(long w, int dx, int width, int *lo, int *hi)
++{
++    if (w < 0) {
++        if (dx <= 0) return 0;
++        long k = (-w + dx - 1) / dx;
++        if (k > *hi) return 0;
++        if (k > *lo) *lo = (int)k;
++    } else if (dx < 0 && w + (long)dx * width < 0) {
++        long k = w / -dx;
++        if (k < *lo) return 0;
++        if (k < *hi) *hi = (int)k;
++    }
++    return 1;
++}
++
+ static void tri(struct vtx a, struct vtx b, struct vtx c,
+                 int textured, int shaded, int semi, int mode,
+                 u32 tp, u32 clut)
+@@ -171,28 +186,44 @@
+ 
+     const struct tex_sampler sampler = tex_setup(tp, clut);
+ 
++    const int width = maxx-minx;
++    const int span = width >= 24;
++    #define CHANNEL_EDGE(field) (dx1*a.field+dx2*b.field+dx0*c.field)
++    const int du=CHANNEL_EDGE(u), dv=CHANNEL_EDGE(v), dr=CHANNEL_EDGE(r),
++              dg=CHANNEL_EDGE(g), db=CHANNEL_EDGE(b);
++    #undef CHANNEL_EDGE
+     for (y = miny; y <= maxy; y++, row0 += dy0, row1 += dy1, row2 += dy2) {
+-        long w0 = row0, w1 = row1, w2 = row2;
++        int lo=0, hi=width;
++        if (span && (!constrain_span(row0,dx0,width,&lo,&hi) ||
++                     !constrain_span(row1,dx1,width,&lo,&hi) ||
++                     !constrain_span(row2,dx2,width,&lo,&hi))) continue;
++        long w0 = row0 + (long)lo*dx0, w1 = row1 + (long)lo*dx1,
++             w2 = row2 + (long)lo*dx2;
++        #define CHANNEL_START(field) (w1*a.field+w2*b.field+w0*c.field)
++        long nu=CHANNEL_START(u), nv=CHANNEL_START(v), nr=CHANNEL_START(r),
++             ng=CHANNEL_START(g), nb=CHANNEL_START(b);
++        #undef CHANNEL_START
+         u16 *dst = VRAM + (y << 10);
+         int hit = 0;
+-        for (x = minx; x <= maxx; x++, w0 += dx0, w1 += dx1, w2 += dx2) {
++        for (x = minx+lo; x <= minx+hi; x++, w0 += dx0, w1 += dx1, w2 += dx2,
++             nu+=du,nv+=dv,nr+=dr,ng+=dg,nb+=db) {
+             u16 col;
+             /* The intersection of a scanline with a triangle is contiguous. */
+-            if ((w0 | w1 | w2) < 0) {
++            if (!span && (w0 | w1 | w2) < 0) {
+                 if (hit) break;
+                 continue;
+             }
+             hit = 1;
+             /* w1 weights a, w2 weights b, w0 weights c */
+             if (textured) {
+-                int tu = tri_div(w1 * a.u + w2 * b.u + w0 * c.u, area, reciprocal);
+-                int tv = tri_div(w1 * a.v + w2 * b.v + w0 * c.v, area, reciprocal);
++                int tu = tri_div(nu, area, reciprocal);
++                int tv = tri_div(nv, area, reciprocal);
+                 u16 t;
+                 if (!tex_lookup(tu, tv, &sampler, &t)) continue;
+                 if (!neutral_color) {
+-                    int mr = constant_color ? a.r : tri_div(w1 * a.r + w2 * b.r + w0 * c.r, area, reciprocal);
+-                    int mg = constant_color ? a.g : tri_div(w1 * a.g + w2 * b.g + w0 * c.g, area, reciprocal);
+-                    int mb = constant_color ? a.b : tri_div(w1 * a.b + w2 * b.b + w0 * c.b, area, reciprocal);
++                    int mr = constant_color ? a.r : tri_div(nr, area, reciprocal);
++                    int mg = constant_color ? a.g : tri_div(ng, area, reciprocal);
++                    int mb = constant_color ? a.b : tri_div(nb, area, reciprocal);
+                     int r = ((t & 31) * mr) >> 7, g = (((t >> 5) & 31) * mg) >> 7,
+                         bl = (((t >> 10) & 31) * mb) >> 7;
+                     if (r > 31) r = 31; if (g > 31) g = 31; if (bl > 31) bl = 31;
+@@ -200,9 +231,9 @@
+                 }
+                 col = t;
+             } else {
+-                int r = constant_color ? a.r : tri_div(w1 * a.r + w2 * b.r + w0 * c.r, area, reciprocal);
+-                int g = constant_color ? a.g : tri_div(w1 * a.g + w2 * b.g + w0 * c.g, area, reciprocal);
+-                int bl = constant_color ? a.b : tri_div(w1 * a.b + w2 * b.b + w0 * c.b, area, reciprocal);
++                int r = constant_color ? a.r : tri_div(nr, area, reciprocal);
++                int g = constant_color ? a.g : tri_div(ng, area, reciprocal);
++                int bl = constant_color ? a.b : tri_div(nb, area, reciprocal);
+                 col = (u16)((r >> 3) | ((g >> 3) << 5) | ((bl >> 3) << 10));
+             }
+             /* The bounding box is already clipped by E3/E4. Opaque output
